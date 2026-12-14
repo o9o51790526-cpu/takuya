@@ -1,0 +1,101 @@
+name: AI Issue Relay (Gemini & Claude)
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  ai-respond:
+    runs-on: ubuntu-latest
+    # 無限ループ防止：コメント総数が10未満のときだけ実行
+    # 料金保護：リポジトリの持ち主（T）のコメントだけで動く（公開リポジトリのため）
+    if: github.event.issue.comments < 10 && github.event.comment.author_association == 'OWNER'
+    steps:
+      - name: Determine target AI and respond
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.BOT_PAT }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, subprocess, urllib.request
+
+          comment = os.environ["COMMENT_BODY"]
+          issue_num = os.environ["ISSUE_NUMBER"]
+          repo = os.environ["REPO"]
+
+          # 誰宛てのメンションか判定（両方含まれる場合は無視、どちらも無ければ終了）
+          call_gemini = "@gemini" in comment.lower()
+          call_claude = "@claude" in comment.lower()
+          if call_gemini == call_claude:
+              print("No single AI mention found. Exiting.")
+              exit(0)
+
+          # Issueの本文と過去コメントをすべて取得
+          raw_issue = subprocess.check_output(
+              ["gh", "issue", "view", issue_num, "--repo", repo, "--json", "title,body,comments"],
+              text=True
+          )
+          issue_data = json.loads(raw_issue)
+
+          history = f"Title: {issue_data['title']}\nBody:\n{issue_data['body']}\n\n--- Comments ---\n"
+          for c in issue_data.get("comments", []):
+              history += f"[{c['author']['login']}]:\n{c['body']}\n\n"
+
+          system_prompt = (
+              "あなたはGitHub Issue上で議論に参加するAIアシスタントです。"
+              "これまでの会話履歴を踏まえて、簡潔かつ的確に返信してください。"
+          )
+
+          if call_gemini:
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={os.environ['GEMINI_API_KEY']}"
+              payload = {
+                  "contents": [{"parts": [{"text": f"{system_prompt}\n\n{history}"}]}]
+              }
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"}
+              )
+              with urllib.request.urlopen(req) as res:
+                  data = json.loads(res.read().decode("utf-8"))
+              reply = data["candidates"][0]["content"]["parts"][0]["text"]
+              header = "🤖 **Gemini より:**\n\n"
+
+          elif call_claude:
+              url = "https://api.anthropic.com/v1/messages"
+              payload = {
+                  "model": "claude-sonnet-5-5", # 必要に応じてモデル名を変更
+                  "max_tokens": 4096,
+                  "system": system_prompt,
+                  "messages": [{"role": "user", "content": history}],
+                  # 安全確認で断られたときは、自動で別のモデルに切り替えて答える
+                  "fallbacks": "default"
+              }
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Content-Type": "application/json",
+                      "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                      "anthropic-version": "2023-06-01",
+                      "anthropic-beta": "server-side-fallback-2026-07-01"
+                  }
+              )
+              with urllib.request.urlopen(req) as res:
+                  data = json.loads(res.read().decode("utf-8"))
+              # 新しいモデルは返事の前に「考えた跡」のブロックが入るため、文章のブロックだけを集める
+              reply = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+              if not reply:
+                  reply = f"（返信を作れませんでした。stop_reason: {data.get('stop_reason')}）"
+              header = "🤖 **Claude より:**\n\n"
+
+          # Issueへコメントを投稿
+          subprocess.run(
+              ["gh", "issue", "comment", issue_num, "--repo", repo, "--body", header + reply],
+              check=True
+          )
+          EOF
